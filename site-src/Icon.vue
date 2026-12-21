@@ -1,6 +1,10 @@
 <script setup>
 defineProps({ name: String, size: { type: Number, default: 18 } })
 const paths = {
+  commit: 'M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
+  folder: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  copy: 'M9 9h11v12H9zM15 6V3H4v12h2',
+  tick: 'm5 12 4 4 10-10',
   announcement: 'M3 9h5l12-5v16L8 15H3zM8 9v6m-3 0 2 6h4l-2-6M22 10v4',
   external: 'M14 3h7v7m0-7L10 14M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5',
   library: 'M3 4h4v16H3zM11 4v16M15 5l4-1 3 15-4 1zM3 9h4',

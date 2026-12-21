@@ -9,11 +9,13 @@ import Materials from './Materials.vue'
 import Announcements from './Announcements.vue'
 import PageNote from './PageNote.vue'
 import ItemPassword from './ItemPassword.vue'
+import ProblemFiles from './ProblemFiles.vue'
 import Rating from './Rating.vue'
 import { ratingBand, ratingOptions } from './ratings.js'
 import Sources from './Sources.vue'
 import { jsonAt, decryptEnvelope, decryptResource, safeMarkdown, textOf, downloadBytes, contestZip } from './resources.js'
 
+const commit = __BUILDER_COMMIT__
 const nav = [['home', '首页', '/'], ['book', '题库', '/problems'], ['trophy', '比赛', '/contests'], ['library', '课件', '/resources']]
 const types = { default: '传统题', interactive: '交互题', submit_answer: '提交答案题', communication: '通信题' }
 const guest = ref({ problems: [], contests: [], materials: [] })
@@ -278,10 +280,6 @@ async function read(name, resource, attachments = {}, markdown = true) {
     else links.forEach(url => URL.revokeObjectURL(url))
   }
 }
-function openFile(name) {
-  const p = record.value
-  read(name, p.file_resources[name], p.file_resources, /\.md$/i.test(name))
-}
 function openContest(name) {
   const c = event.value?.resources || session.value
   if (name === '比赛说明') return read(name, c.contest_md, c.contest_attachments)
@@ -318,11 +316,9 @@ watch([route, admin, current, loading], () => {
   clearReader()
   if (loading.value || failed.value) return
   if (page.value === 'problem' && problem.value) {
-    if (record.value) openFile('statement.md')
-    else if (problem.value.reading) {
-      const { statement, attachments } = problem.value.reading
-      read('statement.md', statement, attachments)
-    }
+    const refs = record.value?.file_resources
+    if (refs) read('statement.md', refs['statement.md'], refs)
+    else if (problem.value.reading) read('statement.md', problem.value.reading.statement, problem.value.reading.attachments)
   }
   if (page.value === 'resource' && material.value?.file) {
     const { file, content, attachments } = material.value
@@ -479,6 +475,7 @@ load()
             <button v-if="page === 'resource' && material.content" :disabled="downloading" @click="download(material.file, material.content)">
               <Icon name="download"/>下载 {{ material.file.split('.').pop().toUpperCase() }}
             </button>
+            <ProblemFiles v-if="page === 'problem' && record" :key="id" :record="record" :title="problem.title" />
             <button v-if="page === 'problem' && record" :disabled="downloading" @click="download(id + '.zip', record.admin_archive)"><Icon name="download"/>下载题目包</button>
             <button v-if="page === 'contest' && event" :disabled="downloading" @click="download('contest-' + id + '.zip')"><Icon name="download"/>下载比赛包</button>
           </div>
@@ -512,15 +509,6 @@ load()
           <div v-else class="notice">{{ material.file }}，请下载后查看。</div>
         </div>
         <div v-else-if="page === 'problem'" class="panel">
-          <div v-if="record" class="tools">
-            <button :class="{ active: selected === 'statement.md' }" @click="openFile('statement.md')">题面</button>
-            <select :value="selected" aria-label="浏览题目文件" @change="openFile($event.target.value)">
-              <option v-for="f in record.files" :key="f">{{ f }}</option>
-            </select>
-            <button class="file-download" aria-label="下载文件" :disabled="!selected || downloading" @click="download(selected.split('/').pop(), record.file_resources[selected])">
-              <Icon name="download" :size="16"/><span>下载文件</span>
-            </button>
-          </div>
           <article v-if="html" v-html="html"></article>
           <pre v-else>{{ reading ? '加载中…' : source }}</pre>
         </div>
@@ -548,7 +536,23 @@ load()
         <ItemLink v-for="m in related" :key="m.id" :to="'/resource/' + m.id" :locked="m.locked">{{ m.title }}</ItemLink>
       </div>
     </main>
-    <footer class="wrap"><img :src="mark" alt="">CP Archive · cyx2009</footer>
+    <footer class="wrap site-footer">
+      <ArchiveLink class="footer-brand" to="/"><img :src="mark" alt="">CP Archive</ArchiveLink>
+      <div class="footer-credits">
+        <span>© 2026 <a href="https://github.com/Caylex09" target="_blank" rel="noopener noreferrer">Caylex</a></span>
+        <span aria-hidden="true">·</span>
+        <span>Built with <svg class="heart" viewBox="0 0 24 24" width="14" height="14" role="img" aria-label="love">
+          <path fill="currentColor" d="M12 21 3.5 12.6C-2 7 5.7-1 11.3 4.7l.7.7.7-.7C18.3-1 26 7 20.5 12.6Z"/>
+        </svg></span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Caylex09/album" target="_blank" rel="noopener noreferrer">GitHub <Icon name="external" :size="13"/></a>
+        <a v-if="commit" class="version" :href="`https://github.com/Caylex09/cp-archive-builder/commit/${commit}`"
+           target="_blank" rel="noopener noreferrer" title="查看当前版本的提交">
+          <Icon name="commit" :size="15"/>{{ commit.slice(0, 6) }}
+        </a>
+      </div>
+    </footer>
     <dialog ref="dialog" aria-labelledby="login-title" @cancel.prevent="cancelLogin" @click.self="cancelLogin">
       <form class="login" @submit.prevent="login(true)">
         <button class="dismiss" type="button" aria-label="关闭" @click="cancelLogin"><Icon name="close"/></button>
