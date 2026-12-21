@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       refresh_contest:
-        description: "Refresh one contest snapshot (leave blank for password changes)"
+        description: "通常留空，比赛会自动同步。仅需单次更新已冻结的比赛时填写其编号。"
         required: false
         type: string
 
@@ -117,6 +117,7 @@ jobs:
           test "$(gh api "repos/$repo" --jq .visibility)" = private
           git -c credential.helper='!gh auth git-credential' clone --quiet --depth 1 --branch main \
             "https://github.com/$repo.git" archives
+          bash builder/snapshot_branch.sh prepare
       - name: Build encrypted data
         env:
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
@@ -130,9 +131,10 @@ jobs:
             args+=(--refresh-contest "$REFRESH_CONTEST")
           fi
           test ! -e site-src/dist/data
+          snapshots="$RUNNER_TEMP/cp-archive-state/.training-state"
           # Validation errors may include private filenames and YAML values.
           if ! python -m builder.build --public-tags --archives archives --site site-src/dist \
-            --state archives/.training-state/state.enc "${args[@]}" >/dev/null 2>&1; then
+            --state "$snapshots/state.enc" --encrypted-archive "$snapshots" "${args[@]}" >/dev/null 2>&1; then
             echo "::error::Private archive build failed. Run python -m builder.check locally and verify the snapshot key and refresh_contest."
             exit 1
           fi
@@ -146,17 +148,10 @@ jobs:
             echo "::error::Unexpected publish files"
             exit 1
           fi
-      - name: Persist encrypted snapshots in private sources
-        working-directory: archives
+      - name: Persist encrypted snapshots on private build-state branch
         env:
           GH_TOKEN: ${{ steps.archive-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          git add -- .training-state/
-          git diff --cached --quiet && exit 0
-          git -c user.name='cp-archive[bot]' -c user.email='cp-archive[bot]@users.noreply.github.com' \
-            commit --quiet -m "Update encrypted archive snapshots"
-          git -c credential.helper='!gh auth git-credential' push --quiet origin HEAD:main
+        run: bash builder/snapshot_branch.sh publish
       - name: Publish generated files to public Pages repository
         working-directory: pages-repo
         env:

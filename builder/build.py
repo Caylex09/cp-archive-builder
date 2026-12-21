@@ -174,8 +174,10 @@ def scan_archives(root: Path) -> tuple[dict, dict]:
                     fail(f"Contest {folder.name}: missing contest.yml")
                 cfg = load_yaml(yml)
                 validate_access(cfg, yml)
-                if set(cfg) - {"start_at", "end_at", "public", "contest_password", "letters"} != {"title", "problems"}:
-                    fail(f"{yml}: expected title, problems, contest_password and optional start_at, end_at, public, letters")
+                if set(cfg) - {"start_at", "end_at", "public", "contest_password", "letters", "frozen"} != {"title", "problems"}:
+                    fail(f"{yml}: expected title, problems, contest_password and optional start_at, end_at, public, letters, frozen")
+                if not isinstance(cfg.get("frozen", False), bool):
+                    fail(f"{yml}: frozen must be true or false")
                 normalize_schedule(cfg, yml)
                 if not isinstance(cfg["title"], str) or not cfg["title"].strip():
                     fail(f"Contest {folder.name}: title must be a non-empty string")
@@ -304,7 +306,7 @@ def main() -> int:
     parser.add_argument("--encrypted-archive", type=Path,
                         help="Private directory for immutable encrypted resource blobs (no plaintext or keys)")
     parser.add_argument("--refresh-contest", action="append", default=[], metavar="ID",
-                        help="Explicitly refresh a contest's pinned reading-resource snapshot (repeatable)")
+                        help="Update a frozen contest once (repeatable). Other contests sync automatically.")
     parser.add_argument("--html-site", type=Path,
                         help="Optional Pages publish repository directory; populated only after a successful encrypted build")
     parser.add_argument("--secrets", type=Path, default=Path("secrets.json"))
@@ -744,16 +746,17 @@ def build(args: argparse.Namespace) -> None:
                 "file_io": entry["config"]["file_io"], "resources": problem_resource_refs[pid]})
         candidate_manifest = {"contest_id": int(cid), "title": cfg["title"], "contest_md": contest_description,
             "contest_attachments": contest_attachments, "statement": contest_statement, "problems": entries_meta}
-        # Published contest reading resources are pinned in encrypted builder state.
-        # Refresh requires an explicit --refresh-contest ID so source edits cannot
-        # silently rewrite the historical contest snapshot.
-        manifest_content = candidate_manifest
-        if cid in contest_locks and cid not in refresh_ids:
-            manifest_content = contest_locks[cid]["manifest"]
+        # Keep the last published version so an existing contest can be frozen
+        # even in the same edit that changes a shared problem.
+        previous = contest_locks.get(cid)
+        if cfg.get("frozen") and previous and cid not in refresh_ids:
+            manifest_content = previous["manifest"]
             restore_snapshot(manifest_content, data_dir, archive_dir)
         else:
-            contest_locks[cid] = {"manifest": candidate_manifest,
-                                  "pinned_at_source_hash": sha(dump_json(candidate_manifest))}
+            manifest_content = candidate_manifest
+            if not previous or previous["manifest"] != candidate_manifest:
+                contest_locks[cid] = {"manifest": candidate_manifest,
+                                      "pinned_at_source_hash": sha(dump_json(candidate_manifest))}
         if cfg.get("public"):
             # Check the actual published snapshot, which can differ from the working roster.
             check_public_attachments(manifest_content["contest_attachments"], f"Contest {cid}")

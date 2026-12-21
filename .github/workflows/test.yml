@@ -6,6 +6,7 @@ on:
     paths:
       - "builder/**"
       - "tests/**"
+      - "webhook/**"
       - "site-src/**"
       - "requirements.txt"
       - ".github/workflows/test.yml"
@@ -13,6 +14,7 @@ on:
     paths:
       - "builder/**"
       - "tests/**"
+      - "webhook/**"
       - "site-src/**"
       - "requirements.txt"
       - ".github/workflows/test.yml"

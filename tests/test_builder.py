@@ -77,6 +77,7 @@ class BuilderTests(unittest.TestCase):
                         {"start_at": "2026-02-30T09:00Z"}, {"start_at": None},
                         {"end_at": start}, {"start_at": start, "end_at": "2026-01-03T01:00Z"},
                         {"start_at": start, "end_at": "2026-01-03T00:59Z"},
+                        {"frozen": "false"}, {"frozen": 1}, {"frozen": None},
                         {"problems": []}, {"problems": [1, 1]}, {"letters": ["B"]},
                         {"letters": ["A", "A"]}, {"letters": ["A", "../B"]}, {"letters": ["A", 2]}):
             with self.subTest(changes=changes):
@@ -113,7 +114,7 @@ class BuilderTests(unittest.TestCase):
             self.assertNotIn("start_at", first["contests"][0])
             self.assertEqual([s["contest_id"] for s in first["problems"][1]["sources"]], [1, 2])
             cfg = yaml.safe_load(self.config.read_bytes())
-            cfg.update(problems=[2], start_at="2026-01-02T17:00Z", end_at="2026-01-03T02:00+08:00")
+            cfg.update(frozen=True, problems=[2], start_at="2026-01-02T17:00Z", end_at="2026-01-03T02:00+08:00")
             self.config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
             updated = publish()
             self.assertEqual([c["id"] for c in updated["contests"]], [1, 2])
@@ -380,10 +381,51 @@ class BuilderTests(unittest.TestCase):
         self.assertIn("manifest", locked)
         self.assertNotIn("sources", locked)
 
+    def test_contests_sync_shared_resources_and_roster_unless_frozen(self):
+        for pid in (1, 2):
+            self.configure(self.archives / f"problems/{pid}/problem.yml", public=True)
+        self.configure(self.config, public=True)
+        for cid, roster in ((2, [1]), (3, [1]), (4, [2])):
+            folder = self.config.parent.parent / str(cid)
+            folder.mkdir()
+            (folder / "contest.md").write_text("Rules", encoding="utf-8")
+            (folder / "contest.yml").write_text(yaml.safe_dump(dict(
+                title=f"Contest {cid}", public=True, problems=roster, contest_password=DEMO_PASSWORD,
+                frozen=cid == 3)), encoding="utf-8")
+        problem = self.archives / "problems/1"
+        (problem / "statement.md").write_text("[sample](sample.txt)", encoding="utf-8")
+        sample = problem / "sample.txt"
+        sample.write_bytes(b"first")
+        first = self.publish()["contests"]
+        # An attachment-only edit reaches both following contests in one run.
+        sample.write_bytes(b"second")
+        updated = self.publish()
+        contests = updated["contests"]
+        self.assertEqual(contests[2:], first[2:])
+        for i in (0, 1):
+            self.assertNotEqual(contests[i], first[i])
+            self.assertEqual(contests[i]["reading"]["problems"][0]["resources"],
+                             updated["problems"][0]["reading"])
+        state = (self.root / "state.enc").read_bytes()
+        self.assertEqual(self.publish(), updated)
+        self.assertEqual((self.root / "state.enc").read_bytes(), state)
+
+        self.configure(self.config, title="Revised", problems=[2], letters=["D"])
+        self.config.with_name("contest.md").write_text("New rules", encoding="utf-8")
+        self.configure(self.config.parent.parent / "3/contest.yml", frozen=False)
+        latest = self.publish()
+        self.assertEqual(latest["contests"][0]["title"], "Revised")
+        self.assertNotEqual(latest["contests"][0]["reading"]["contest_md"], contests[0]["reading"]["contest_md"])
+        self.assertEqual(latest["problems"][0]["sources"], [
+            {"contest_id": 2, "letter": "A"}, {"contest_id": 3, "letter": "A"}])
+        self.assertEqual(latest["problems"][1]["sources"][0], {"contest_id": 1, "letter": "D"})
+        self.assertEqual(latest["contests"][2]["reading"]["problems"][0]["resources"],
+                         latest["problems"][0]["reading"])
+
     def test_public_contest_checks_actual_snapshot_and_relocks(self):
         self.publish()
         self.configure(self.archives / "problems/1/problem.yml", public=True)
-        self.config.write_text("title: Demo\npublic: true\ncontest_password: test-contest\nproblems: [1]", encoding="utf-8")
+        self.configure(self.config, public=True, frozen=True, problems=[1])
         with self.assertRaisesRegex(BuildError, "non-public problem 2"):
             self.publish()
         self.configure(self.archives / "problems/2/problem.yml", public=True)
@@ -721,8 +763,8 @@ class BuilderTests(unittest.TestCase):
             contest_manifest = json.loads(decrypt_envelope(contest_env, contest_password.encode(), password_wrapped=True))
             self.assertEqual(contest_manifest["problems"][0]["letter"], "A")
             self.assertIn("attachments", contest_manifest["problems"][1]["resources"])
-            # A source edit does not silently replace an already-published
-            # contest reading snapshot unless --refresh-contest is explicit.
+            # Freezing an existing contest keeps its last published statement.
+            self.configure(self.config, frozen=True)
             contest_url = index["contests"][0]["manifest"]
             statement_path = archives / "problems" / "1" / "statement.md"
             original_statement = statement_path.read_text(encoding="utf-8")
@@ -750,7 +792,7 @@ class BuilderTests(unittest.TestCase):
             config_ref = admin_contest["files_resources"]["contest.yml"]
             exported = decrypt_envelope(json.loads((data / config_ref["url"]).read_bytes()),
                                         base64.b64decode(config_ref["key"]), password_wrapped=False)
-            self.assertEqual(yaml.safe_load(exported), {"title": "Training", "problems": [1, 2]})
+            self.assertEqual(yaml.safe_load(exported), {"title": "Training", "problems": [1, 2], "frozen": True})
             self.assertNotIn(contest_password, json.dumps(contest_manifest))
             for path in data.rglob("*"):
                 if path.is_file():
@@ -791,6 +833,92 @@ class BuilderTests(unittest.TestCase):
             self.assertEqual(read_private_state(path, key)["contest_locks"]["1"]["manifest"]["statement"], "v1")
             with self.assertRaises(BuildError):
                 read_private_state(path, os.urandom(32))
+
+
+class SnapshotBranchTests(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1] / "builder/snapshot_branch.sh"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.sources = self.root / "archives"
+        self.remote = self.root / "private.git"
+        make_archives(self.sources)
+        self.git(self.root, "init", "--bare", "-b", "main", str(self.remote))
+        self.git(self.sources, "init", "-b", "main")
+        self.git(self.sources, "remote", "add", "origin", self.remote.as_uri())
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test",
+                               "-c", "user.email=test@example.org", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def snapshots(self, run, action, *, success=True):
+        runner = self.root / run
+        runner.mkdir(exist_ok=True)
+        result = subprocess.run(["bash", str(self.script), action], cwd=self.root,
+                                env=dict(os.environ, RUNNER_TEMP=str(runner)),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        return runner / "cp-archive-state" / ".training-state"
+
+    def build_site(self, directory):
+        site = self.root / directory.parent.name / "site"
+        with patch.dict(os.environ, ADMIN_PASSWORD="fixture", BUILD_STATE_KEY=base64.b64encode(b"x"*32).decode()):
+            build(Namespace(archives=self.sources, site=site, state=directory / "state.enc",
+                            encrypted_archive=directory, secrets=None, public_tags=True,
+                            refresh_contest=[], html_site=None))
+        return json.loads((site / "data/index.json").read_bytes())
+
+    def test_migrate_then_update_only_build_state(self):
+        legacy = self.sources / ".training-state"
+        # Each release uses a clean site directory and the same encrypted state key.
+        first = self.build_site(legacy)
+        self.git(self.sources, "add", ".training-state", "problems", "contests")
+        self.git(self.sources, "commit", "-m", "Original site")
+        self.git(self.sources, "push", "origin", "main")
+        main = self.git(self.remote, "rev-parse", "main")
+        state = self.snapshots("migration", "prepare")
+        self.assertEqual(first, self.build_site(state))
+        self.snapshots("migration", "publish")
+        self.assertEqual(self.git(self.remote, "rev-parse", "main:.training-state"),
+                         self.git(self.remote, "rev-parse", "build-state:.training-state"))
+        self.assertEqual(self.git(self.remote, "ls-tree", "--name-only", "build-state"), ".training-state")
+        self.assertEqual(self.git(self.remote, "rev-list", "--count", "build-state"), "1")
+
+        (self.sources / "problems/1/statement.md").write_text("Revised", encoding="utf-8")
+        updated = self.build_site(self.snapshots("update", "prepare"))
+        self.assertNotEqual(updated, first)
+        self.snapshots("update", "publish")
+        self.assertEqual(self.build_site(self.snapshots("repeat", "prepare")), updated)
+        self.snapshots("repeat", "publish")
+        self.assertEqual(self.git(self.remote, "rev-list", "--count", "build-state"), "2")
+        self.assertEqual(self.git(self.remote, "rev-parse", "main"), main)
+        self.assertFalse(self.git(self.sources, "status", "--porcelain", "--", ".training-state"))
+
+    def test_first_publish_and_missing_snapshot_guards(self):
+        state = self.snapshots("initial", "prepare")
+        self.assertFalse(state.exists())
+        self.snapshots("initial", "publish", success=False)
+        data = self.root / "pages-repo/data"
+        data.mkdir(parents=True)
+        (data / "index.json").write_text("{}")
+        self.snapshots("missing", "prepare", success=False)
+        self.build_site(state)
+        self.snapshots("initial", "publish")
+        self.assertTrue((self.snapshots("next", "prepare") / "state.enc").is_file())
+        self.git(self.sources, "remote", "set-url", "origin", (self.root / "unavailable").as_uri())
+        self.snapshots("offline", "prepare", success=False)
+
+    def test_existing_invalid_branch_never_falls_back_to_main(self):
+        legacy = self.sources / ".training-state"
+        legacy.mkdir()
+        (legacy / "state.enc").write_bytes(b"old snapshot")
+        self.git(self.sources, "add", ".training-state", "problems")
+        self.git(self.sources, "commit", "-m", "Source tree")
+        self.git(self.sources, "push", "origin", "main:build-state")
+        self.snapshots("wrong-branch", "prepare", success=False)
 
 
 if __name__ == "__main__":

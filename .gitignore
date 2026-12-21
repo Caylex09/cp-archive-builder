@@ -11,6 +11,8 @@ __pycache__/
 *.py[cod]
 .venv/
 .env
+.dev.vars*
+.wrangler/
 secrets.json
 private-secrets.json
 *.exe
@@ -19,9 +21,12 @@ private-secrets.json
 /problems/*/data/
 *.pem
 *.key
+password.txt
+/.secrets/
 /.training-state/
 # Independent repositories. Never include private source material in the builder.
 /archives/
 /pages-repo/
 /problem-bank/
 /cp-problem-bank/
+*:Zone.Identifier

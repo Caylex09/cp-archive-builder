@@ -1,0 +1,12 @@
+name = "cp-archive-webhook"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+APP_ID = "6321801"
+
+[observability]
+enabled = false
