@@ -1,0 +1,173 @@
+name: Deploy CP Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_contest:
+        description: "Refresh one contest snapshot (leave blank for password changes)"
+        required: false
+        type: string
+
+  push:
+    branches: [main]
+    paths:
+      - "builder/**"
+      - "site-src/**"
+      - "requirements.txt"
+      - ".github/workflows/deploy.yml"
+  schedule:
+    - cron: "23 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cp-archive-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'Caylex09/cp-archive-builder' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.ARCHIVE_APP_CLIENT_ID != '')
+    runs-on: ubuntu-latest
+    environment: archive-build
+    steps:
+      - name: Check builder configuration
+        env:
+          CLIENT_ID: ${{ vars.ARCHIVE_APP_CLIENT_ID }}
+          HAS_KEY: ${{ secrets.ARCHIVE_APP_PRIVATE_KEY != '' }}
+          HAS_ADMIN: ${{ secrets.ADMIN_PASSWORD != '' }}
+          HAS_STATE: ${{ secrets.BUILD_STATE_KEY != '' }}
+        run: |
+          if [[ -z "$CLIENT_ID" || "$CLIENT_ID" =~ [[:space:]] || "$HAS_KEY" != true || "$HAS_ADMIN" != true || "$HAS_STATE" != true ]]; then
+            echo "::error::Check the repository Client ID and archive-build environment secrets (see DEPLOY.md)."
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site-src/package-lock.json
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Check builder isolation
+        run: test ! -e archives && test ! -e pages-repo
+      - run: npm ci
+        working-directory: site-src
+      - run: node --test tests/*.test.mjs
+      - name: Create Pages token
+        id: pages-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: ${{ vars.ARCHIVE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: cp-archive-pages
+          permission-contents: write
+      - name: Check public destination and resolve Pages base
+        env:
+          GH_TOKEN: ${{ steps.pages-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY_OWNER/cp-archive-pages"
+          test "$(gh api "repos/$repo" --jq .visibility)" = public
+          git -c credential.helper='!gh auth git-credential' clone --depth 1 \
+            "https://github.com/$repo.git" pages-repo
+          if git -C pages-repo rev-parse --verify HEAD >/dev/null 2>&1; then
+            test "$(git -C pages-repo branch --show-current)" = main
+            test -f pages-repo/.nojekyll || { echo "::error::Use an empty repository for the first publish."; exit 1; }
+          fi
+          if find pages-repo -not -path 'pages-repo/.git/*' -type l -print -quit | grep -q .; then
+            echo "::error::Unexpected symlink in Pages repo"
+            exit 1
+          fi
+          base=/cp-archive-pages/
+          if [[ -f pages-repo/CNAME ]]; then
+            test "$(cat pages-repo/CNAME)" = cp-archive.cyx2009.top
+            base=/
+          fi
+          echo "PAGES_BASE=$base" >> "$GITHUB_ENV"
+      - run: npm run build -- --base="$PAGES_BASE"
+        working-directory: site-src
+      - run: cp site-src/dist/index.html site-src/dist/404.html
+      - name: Create private archive token
+        id: archive-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: ${{ vars.ARCHIVE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: cp-archive
+          permission-contents: write
+      - name: Check and fetch private sources
+        env:
+          GH_TOKEN: ${{ steps.archive-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY_OWNER/cp-archive"
+          test "$(gh api "repos/$repo" --jq .visibility)" = private
+          git -c credential.helper='!gh auth git-credential' clone --quiet --depth 1 --branch main \
+            "https://github.com/$repo.git" archives
+      - name: Build encrypted data
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          BUILD_STATE_KEY: ${{ secrets.BUILD_STATE_KEY }}
+          ARCHIVE_DEPLOY: "1"
+          REFRESH_CONTEST: ${{ inputs.refresh_contest }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "${REFRESH_CONTEST:-}" ]]; then
+            args+=(--refresh-contest "$REFRESH_CONTEST")
+          fi
+          test ! -e site-src/dist/data
+          # Validation errors may include private filenames and YAML values.
+          if ! python -m builder.build --public-tags --archives archives --site site-src/dist \
+            --state archives/.training-state/state.enc "${args[@]}" >/dev/null 2>&1; then
+            echo "::error::Private archive build failed. Run python -m builder.check locally and verify the snapshot key and refresh_contest."
+            exit 1
+          fi
+          test -f site-src/dist/index.html
+          test -f site-src/dist/data/index.json
+          test -f site-src/dist/data/admin.json
+          if find site-src/dist -type l -print -quit | grep -q . || \
+             find site-src/dist/data -type f ! -path 'site-src/dist/data/index.json' \
+               ! -path 'site-src/dist/data/admin.json' ! -path 'site-src/dist/data/resources/*/*.enc' \
+               ! -path 'site-src/dist/data/manifests/*.enc' -print -quit | grep -q .; then
+            echo "::error::Unexpected publish files"
+            exit 1
+          fi
+      - name: Persist encrypted snapshots in private sources
+        working-directory: archives
+        env:
+          GH_TOKEN: ${{ steps.archive-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git add -- .training-state/
+          git diff --cached --quiet && exit 0
+          git -c user.name='cp-archive[bot]' -c user.email='cp-archive[bot]@users.noreply.github.com' \
+            commit --quiet -m "Update encrypted archive snapshots"
+          git -c credential.helper='!gh auth git-credential' push --quiet origin HEAD:main
+      - name: Publish generated files to public Pages repository
+        working-directory: pages-repo
+        env:
+          GH_TOKEN: ${{ steps.pages-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git rm -rq --ignore-unmatch -- assets data index.html 404.html .nojekyll
+          cp -R ../site-src/dist/{index.html,404.html,assets,data} .
+          touch .nojekyll
+          git add -- index.html 404.html assets data .nojekyll
+          git diff --cached --quiet && exit 0
+          git -c user.name='cp-archive[bot]' -c user.email='cp-archive[bot]@users.noreply.github.com' \
+            commit -m "Publish CP Archive"
+          git -c credential.helper='!gh auth git-credential' push origin HEAD:refs/heads/main

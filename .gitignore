@@ -1,0 +1,27 @@
+/site/data/
+/dist/
+/.training-cache/
+/site-src/public/data/
+/site-src/node_modules/
+/site-src/dist/
+/site-src/data/
+node_modules/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+.env
+secrets.json
+private-secrets.json
+*.exe
+*.o
+*.obj
+/problems/*/data/
+*.pem
+*.key
+/.training-state/
+# Independent repositories. Never include private source material in the builder.
+/archives/
+/pages-repo/
+/problem-bank/
+/cp-problem-bank/
